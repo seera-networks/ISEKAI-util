@@ -171,7 +171,14 @@ const SEC1_UNCOMPRESSED_LEN: usize = 1 + 2 * COORDINATE_LEN;
 /// above it refuses anything that is not an EC P-256 key with two full-length
 /// coordinates — so a short `x` cannot be zero-extended into a *different*
 /// point, which is the one way sloppy decoding here would change which key a
-/// JWK names.
+/// JWK names. Full-length also means *canonically* encoded: the engine is
+/// base64url with no padding and no trailing bits, so one key has one `x`.
+///
+/// **Members other than `kty`, `crv`, `x` and `y` are ignored**, which 0.13's
+/// `from_jwk_str` did not do — it refused the whole key. That is deliberate
+/// here: a JWK from a JWKS carries `kid`, `use`, `alg`, and none of them
+/// change which key this is or what its thumbprint ([`jwk_thumbprint`], and so
+/// the Endpoint ID) comes out as.
 pub fn public_key_from_jwk(jwk: &Value) -> Result<p256::PublicKey, PopError> {
     if !jwk.is_object() {
         return Err(PopError::JwkNotObject);
@@ -197,14 +204,21 @@ pub fn public_key_from_jwk(jwk: &Value) -> Result<p256::PublicKey, PopError> {
 /// The members a thumbprint is computed over are exactly these four
 /// ([`jwk_thumbprint`]), so a key that goes out this way and comes back through
 /// [`public_key_from_jwk`] keeps its Endpoint ID.
+///
+/// **The order they appear in is not part of the contract.** `serde_json`
+/// orders an object's members by key unless something in the graph turns on
+/// its `preserve_order` feature, which is not this crate's to decide. Identity
+/// does not rest on it: [`jwk_thumbprint`] builds the RFC 7638 form itself,
+/// and anything that needs stable *text* has to canonicalise the same way
+/// rather than compare what this returns.
 pub fn jwk_from_public_key(key: &p256::PublicKey) -> Value {
-    // Renamed in the 0.14 generation: `ToEncodedPoint::to_encoded_point` is
-    // `ToSec1Point::to_sec1_point`, and the old spelling is deprecated.
+    // `to_uncompressed_point` rather than `to_sec1_point(false)`: it returns a
+    // statically sized point, so the fixed offsets below rest on a type rather
+    // than on a `debug_assert` that a release build throws away.
     use p256::elliptic_curve::sec1::ToSec1Point;
 
-    let point = key.to_sec1_point(false);
-    let bytes = point.as_bytes();
-    debug_assert_eq!(bytes.len(), SEC1_UNCOMPRESSED_LEN, "uncompressed point");
+    let point = key.to_uncompressed_point();
+    let bytes: &[u8; SEC1_UNCOMPRESSED_LEN] = point.as_ref();
     serde_json::json!({
         "kty": "EC",
         "crv": "P-256",
@@ -348,6 +362,32 @@ mod tests {
                 "a pair that is not on the curve",
                 serde_json::json!({"kty": "EC", "crv": "P-256", "x": y, "y": x}),
             ),
+            (
+                // **One key, one `x`.** Padding would be a second spelling of
+                // the same 32 bytes, and the Endpoint ID is a hash of the
+                // strings — so the engine's `RequireNone` is load-bearing, and
+                // this is what says so. (Measured: with an engine indifferent
+                // to padding, this case is accepted and this test fails. An
+                // engine that *required* padding would be caught by every
+                // other test here instead, since no real JWK would decode.)
+                "a padded coordinate",
+                serde_json::json!({"kty": "EC", "crv": "P-256", "x": format!("{x}="), "y": y}),
+            ),
+            (
+                // The other spelling: 32 bytes need 43 base64url characters,
+                // whose last one carries four bits beyond them. Flipping one
+                // decodes to the same bytes unless the engine refuses trailing
+                // bits, which is the second half of "one key, one `x`".
+                // (Measured the same way: allow trailing bits and this case is
+                // accepted.)
+                "a coordinate with trailing bits set",
+                serde_json::json!({
+                    "kty": "EC",
+                    "crv": "P-256",
+                    "x": with_trailing_bits(&x),
+                    "y": y,
+                }),
+            ),
         ];
         for (what, jwk) in cases {
             assert!(
@@ -355,6 +395,48 @@ mod tests {
                 "{what} was accepted as a P-256 key",
             );
         }
+    }
+
+    /// Re-spell the last base64url character so that the four bits past the
+    /// 32nd byte differ while the bits inside it do not: the same key, with
+    /// trailing bits set.
+    fn with_trailing_bits(coordinate: &str) -> String {
+        const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+        let (head, last) = coordinate.split_at(coordinate.len() - 1);
+        let value = ALPHABET
+            .iter()
+            .position(|c| *c == last.as_bytes()[0])
+            .expect("a base64url character");
+        // Keep the two significant bits, flip one of the four spare ones.
+        let respelled = (value & 0b11_0000) | ((value & 0b00_1111) ^ 0b00_0001);
+        format!("{head}{}", ALPHABET[respelled] as char)
+    }
+
+    /// A JWK out of a JWKS carries more than the four required members, and
+    /// none of them change which key it is — 0.13 refused such a key, this
+    /// does not, and the difference is deliberate.
+    #[test]
+    fn members_beyond_the_required_four_are_ignored() {
+        let (signing_key, jwk) = test_key();
+        let decorated = serde_json::json!({
+            "kty": "EC",
+            "crv": "P-256",
+            "x": jwk["x"],
+            "y": jwk["y"],
+            "kid": "k1",
+            "use": "sig",
+            "alg": "ES256",
+        });
+        assert_eq!(
+            public_key_from_jwk(&decorated).unwrap(),
+            p256::PublicKey::from(*signing_key.verifying_key()),
+        );
+        // And the identity it carries is the same, because the thumbprint is
+        // computed over the four.
+        assert_eq!(
+            endpoint_id_from_jwk(&decorated).unwrap(),
+            endpoint_id_from_jwk(&jwk).unwrap(),
+        );
     }
 
     #[test]
