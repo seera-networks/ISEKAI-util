@@ -148,6 +148,83 @@ pub fn canonical_pop_string(
     format!("{method}\n{path_with_query}\n{endpoint_id}\n{timestamp}\n{nonce}\n{body_hash}")
 }
 
+/// How long each coordinate of a P-256 point is, and how long the SEC1
+/// uncompressed encoding of the point is with its `0x04` tag.
+///
+/// RFC 7518 §6.2.1.2 requires an EC JWK's `x` and `y` to be the full field
+/// size, left-padded — which is what makes a fixed length the right check
+/// rather than a convenience.
+const COORDINATE_LEN: usize = 32;
+const SEC1_UNCOMPRESSED_LEN: usize = 1 + 2 * COORDINATE_LEN;
+
+/// The P-256 public key an EC JWK names.
+///
+/// **Here because `p256` 0.14 has no JWK support**: it went out of the
+/// RustCrypto elliptic-curve stack in that generation, and this module already
+/// reads the members a thumbprint is made of. Taking 0.14 is what moves
+/// `crypto-bigint` off 0.5 (RUSTSEC-2026-0387), so the conversion had to live
+/// somewhere; one copy, beside `jwk_thumbprint`, is the place where both
+/// planes already look.
+///
+/// **What makes this safe is not the parsing.** `from_sec1_bytes` is what
+/// refuses a pair of coordinates that is not a point on the curve. The parsing
+/// above it refuses anything that is not an EC P-256 key with two full-length
+/// coordinates — so a short `x` cannot be zero-extended into a *different*
+/// point, which is the one way sloppy decoding here would change which key a
+/// JWK names.
+pub fn public_key_from_jwk(jwk: &Value) -> Result<p256::PublicKey, PopError> {
+    if !jwk.is_object() {
+        return Err(PopError::JwkNotObject);
+    }
+    if jwk_str(jwk, "kty")? != "EC" {
+        return Err(PopError::UnsupportedKey);
+    }
+    if jwk_str(jwk, "crv")? != "P-256" {
+        return Err(PopError::UnsupportedKey);
+    }
+    let x = coordinate(jwk_str(jwk, "x")?)?;
+    let y = coordinate(jwk_str(jwk, "y")?)?;
+
+    let mut sec1 = [0u8; SEC1_UNCOMPRESSED_LEN];
+    sec1[0] = 0x04;
+    sec1[1..=COORDINATE_LEN].copy_from_slice(&x);
+    sec1[1 + COORDINATE_LEN..].copy_from_slice(&y);
+    p256::PublicKey::from_sec1_bytes(&sec1).map_err(|e| PopError::InvalidPublicKey(e.to_string()))
+}
+
+/// The EC JWK for a P-256 public key: `kty`, `crv`, `x`, `y`, and nothing else.
+///
+/// The members a thumbprint is computed over are exactly these four
+/// ([`jwk_thumbprint`]), so a key that goes out this way and comes back through
+/// [`public_key_from_jwk`] keeps its Endpoint ID.
+pub fn jwk_from_public_key(key: &p256::PublicKey) -> Value {
+    // Renamed in the 0.14 generation: `ToEncodedPoint::to_encoded_point` is
+    // `ToSec1Point::to_sec1_point`, and the old spelling is deprecated.
+    use p256::elliptic_curve::sec1::ToSec1Point;
+
+    let point = key.to_sec1_point(false);
+    let bytes = point.as_bytes();
+    debug_assert_eq!(bytes.len(), SEC1_UNCOMPRESSED_LEN, "uncompressed point");
+    serde_json::json!({
+        "kty": "EC",
+        "crv": "P-256",
+        "x": URL_SAFE_NO_PAD.encode(&bytes[1..=COORDINATE_LEN]),
+        "y": URL_SAFE_NO_PAD.encode(&bytes[1 + COORDINATE_LEN..]),
+    })
+}
+
+/// One coordinate of a JWK point: base64url, and exactly the field size.
+fn coordinate(value: &str) -> Result<[u8; COORDINATE_LEN], PopError> {
+    let bytes = URL_SAFE_NO_PAD
+        .decode(value)
+        .map_err(|_| PopError::InvalidPublicKey("a coordinate is not base64url".into()))?;
+    bytes.try_into().map_err(|_| {
+        PopError::InvalidPublicKey(format!(
+            "a coordinate is not {COORDINATE_LEN} bytes, which RFC 7518 requires"
+        ))
+    })
+}
+
 /// Verify a PoP signature over `canonical` using the Endpoint's `cnf` JWK.
 ///
 /// The signature must be an ECDSA P-256 / SHA-256 signature (spec §8.0),
@@ -156,8 +233,7 @@ pub fn canonical_pop_string(
 pub fn verify_pop(jwk: &Value, canonical: &str, signature_b64url: &str) -> Result<(), PopError> {
     use p256::ecdsa::signature::Verifier;
 
-    let public_key = p256::PublicKey::from_jwk_str(&jwk.to_string())
-        .map_err(|e| PopError::InvalidPublicKey(e.to_string()))?;
+    let public_key = public_key_from_jwk(jwk)?;
     let verifying_key = p256::ecdsa::VerifyingKey::from(public_key);
 
     let sig_bytes = URL_SAFE_NO_PAD
@@ -203,8 +279,82 @@ mod tests {
         // whole test is reproducible without an RNG.
         let signing_key = p256::ecdsa::SigningKey::from_slice(&[7u8; 32]).unwrap();
         let public_key = p256::PublicKey::from(*signing_key.verifying_key());
-        let jwk: Value = serde_json::from_str(&public_key.to_jwk_string()).unwrap();
+        let jwk = jwk_from_public_key(&public_key);
         (signing_key, jwk)
+    }
+
+    /// A key that goes out as a JWK and comes back is the same key — which is
+    /// what the Endpoint ID resting on those four members requires.
+    #[test]
+    fn a_key_survives_the_jwk_round_trip() {
+        let (signing_key, jwk) = test_key();
+        let expected = p256::PublicKey::from(*signing_key.verifying_key());
+        assert_eq!(public_key_from_jwk(&jwk).unwrap(), expected);
+
+        // And the members are the four a thumbprint is made of, with nothing
+        // else in the object.
+        let mut members: Vec<&str> = jwk
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        members.sort_unstable();
+        assert_eq!(members, ["crv", "kty", "x", "y"]);
+    }
+
+    /// **The parsing's job**, now that it is ours: refuse anything that is not
+    /// an EC P-256 key with two full-length coordinates, so that no two
+    /// different JWKs can name one key.
+    #[test]
+    fn what_is_not_a_p256_jwk_is_refused() {
+        let (_, good) = test_key();
+        let x = good["x"].as_str().unwrap().to_owned();
+        let y = good["y"].as_str().unwrap().to_owned();
+
+        let cases: Vec<(&str, Value)> = vec![
+            ("not an object", Value::String("ec".into())),
+            (
+                "another key type",
+                serde_json::json!({"kty": "RSA", "crv": "P-256", "x": x, "y": y}),
+            ),
+            (
+                "another curve",
+                serde_json::json!({"kty": "EC", "crv": "P-384", "x": x, "y": y}),
+            ),
+            (
+                "no y",
+                serde_json::json!({"kty": "EC", "crv": "P-256", "x": x}),
+            ),
+            (
+                "a coordinate that is not base64url",
+                serde_json::json!({"kty": "EC", "crv": "P-256", "x": "!!!", "y": y}),
+            ),
+            (
+                // Dropping the leading byte of `x` is the mistake a decoder
+                // that zero-extends would turn into a *different* point.
+                "a short coordinate",
+                serde_json::json!({
+                    "kty": "EC",
+                    "crv": "P-256",
+                    "x": URL_SAFE_NO_PAD.encode(&URL_SAFE_NO_PAD.decode(&x).unwrap()[1..]),
+                    "y": y,
+                }),
+            ),
+            (
+                // Two valid-looking coordinates that are not a point on the
+                // curve: this is the one `from_sec1_bytes` catches, not the
+                // parsing.
+                "a pair that is not on the curve",
+                serde_json::json!({"kty": "EC", "crv": "P-256", "x": y, "y": x}),
+            ),
+        ];
+        for (what, jwk) in cases {
+            assert!(
+                public_key_from_jwk(&jwk).is_err(),
+                "{what} was accepted as a P-256 key",
+            );
+        }
     }
 
     #[test]
