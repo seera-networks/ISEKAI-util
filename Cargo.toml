@@ -22,7 +22,11 @@ hickory-resolver = "0.26.1"
 instant-acme = { git = "https://github.com/seera-networks/instant-acme.git", rev = "52bbb45e0b7b987cf12871ecbdf000d8479d96ef", features = ["fs", "x509-parser"] }
 openssl = { version = "0.10", default-features = false }
 # ECDSA P-256 / JWK for Endpoint PoP verification (P2P Connect).
-p256 = { version = "0.13", default-features = false, features = ["ecdsa", "jwk", "std"] }
+# **No `jwk` feature, because 0.14 has none** — the JSON Web Key support went
+# out of the RustCrypto elliptic-curve stack in that generation. `pop.rs` does
+# that conversion itself now, which is why 0.14 could be taken at all: it is
+# where `crypto-bigint` stops being 0.5 (RUSTSEC-2026-0387).
+p256 = { version = "0.14", default-features = false, features = ["ecdsa", "std"] }
 # `query` is for the Cloudflare record lookup in `dns::delete_host_record`:
 # the name goes in a query parameter, and encoding it by hand would be correct
 # only for the hosts we happen to pass today.
