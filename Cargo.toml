@@ -15,13 +15,19 @@ repository = "https://github.com/seera-networks/ISEKAI-util"
 # from a file path.
 [dependencies]
 anyhow = "1"
+# ML-DSA (FIPS 204) for Endpoint PoP verification (P2P Connect). The same
+# implementation ISEKAI-identity verifies with, so the two cannot disagree on
+# what a valid signature is; it is already in consumers' trees through rustls.
+# 1.18 is where `ML_DSA_65` / `ML_DSA_87` became part of the stable
+# `signature` API.
+aws-lc-rs = "1.18"
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
 base64 = "0.22.1"
 hickory-net = "0.26.1"
 hickory-resolver = "0.26.1"
 instant-acme = { git = "https://github.com/seera-networks/instant-acme.git", rev = "52bbb45e0b7b987cf12871ecbdf000d8479d96ef", features = ["fs", "x509-parser"] }
 openssl = { version = "0.10", default-features = false }
-# ECDSA P-256 / JWK for Endpoint PoP verification (P2P Connect).
+# ECDSA P-256 for Endpoint PoP verification (P2P Connect).
 # **No `jwk` feature, because 0.14 has none** — the JSON Web Key support went
 # out of the RustCrypto elliptic-curve stack in that generation. `pop.rs` does
 # that conversion itself now, which is why 0.14 could be taken at all: it is

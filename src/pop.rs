@@ -2,8 +2,8 @@
 //!
 //! These helpers let the MASQUE Proxy verify, *offline*, that a request was
 //! signed by the Endpoint private key that a given Endpoint Token is bound to.
-//! The Endpoint's ECDSA P-256 public key is carried inside the Endpoint Token
-//! as an RFC 7800 `cnf.jwk` confirmation key (decision D-2 in
+//! The Endpoint's public key is carried inside the Endpoint Token as an
+//! RFC 7800 `cnf.jwk` confirmation key (decision D-2 in
 //! `docs/p2p_connect_implementation_plan.md`), so no round-trip to the Identity
 //! API is required.
 //!
@@ -11,9 +11,22 @@
 //! (`docs/p2p_connect_spec.md`):
 //!
 //! * §4.2 — Endpoint ID = `SHA256(JWK Thumbprint)`
-//! * §8.0 — the PoP canonical request string and its ECDSA P-256 / SHA-256
-//!   signature
+//! * §8.0 — the PoP canonical request string and its signature
 //! * RFC 7638 — the JWK thumbprint itself
+//!
+//! Two kinds of Endpoint key are accepted ([`KeyAlg`]):
+//!
+//! * **`EC` / `P-256`** — ECDSA P-256 / SHA-256 (ES256);
+//! * **`AKP` / `ML-DSA-65` or `ML-DSA-87`** (RFC 9964) — FIPS 204 *pure*
+//!   ML-DSA with an empty context string, the same set ISEKAI-identity
+//!   accepts. ML-DSA-44 is registered by RFC 9964 but is not accepted by
+//!   Identity, so it is refused here too.
+//!
+//! **The key chooses the algorithm.** Nothing in a request says which
+//! algorithm its signature uses, so there is nothing an attacker can name to
+//! pick a weaker one. A caller that should not take every kind of key — a
+//! relay's node key at enrolment, say — asks [`key_alg`] and keeps its own
+//! allow-list.
 //!
 //! It performs **no** timestamp-skew or nonce-replay checking; those are
 //! stateful concerns handled by the request middleware (implementation-plan
@@ -34,20 +47,23 @@ pub enum PopError {
     /// The supplied JWK value was not a JSON object.
     #[error("JWK is not a JSON object")]
     JwkNotObject,
-    /// A required JWK member (`kty`, `crv`, `x`, `y`) was absent or not a string.
+    /// A required JWK member (`kty`, and `crv`, `x`, `y` for `EC` or `alg`,
+    /// `pub` for `AKP`) was absent or not a string.
     #[error("JWK is missing required member `{0}`")]
     JwkMissingField(&'static str),
-    /// The key is not an EC P-256 key, the only type P2P Connect supports.
-    #[error("unsupported key: expected an EC P-256 JWK")]
+    /// The key is neither an EC P-256 key nor an ML-DSA-65/87 AKP key, the
+    /// types P2P Connect supports.
+    #[error("unsupported key: expected an EC P-256 or an ML-DSA-65/87 AKP JWK")]
     UnsupportedKey,
-    /// The JWK could not be parsed into a usable public key.
+    /// The JWK could not be parsed into a usable public key, or carries
+    /// private key material.
     #[error("invalid JWK public key: {0}")]
     InvalidPublicKey(String),
     /// The signature was not valid base64url.
     #[error("PoP signature is not valid base64url")]
     SignatureEncoding,
     /// The signature bytes were neither a 64-byte fixed (P1363) nor a DER ECDSA
-    /// signature.
+    /// signature, or not the exact length of the key's ML-DSA signature.
     #[error("PoP signature is malformed")]
     SignatureMalformed,
     /// The signature did not verify against the canonical string and key.
@@ -55,19 +71,147 @@ pub enum PopError {
     VerificationFailed,
 }
 
-/// Compute the RFC 7638 JWK thumbprint (SHA-256) of an EC P-256 public key.
+/// Which kind of Endpoint key a JWK is, and so which algorithm its PoP
+/// signatures are verified with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum KeyAlg {
+    /// `EC` / `P-256`: ECDSA P-256 / SHA-256.
+    Es256,
+    /// `AKP` / `ML-DSA-65`: FIPS 204 pure ML-DSA-65, empty context.
+    MlDsa65,
+    /// `AKP` / `ML-DSA-87`: FIPS 204 pure ML-DSA-87, empty context.
+    MlDsa87,
+}
+
+impl KeyAlg {
+    /// The decoded length of an `AKP` key's `pub` and of its signatures, which
+    /// FIPS 204 fixes per parameter set. `None` for a key that is not ML-DSA.
+    fn ml_dsa_lengths(self) -> Option<(usize, usize)> {
+        match self {
+            Self::Es256 => None,
+            Self::MlDsa65 => Some((1952, 3309)),
+            Self::MlDsa87 => Some((2592, 4627)),
+        }
+    }
+}
+
+/// Which kind of Endpoint key `jwk` is, having parsed it as strictly as
+/// [`verify_pop`] would.
 ///
-/// Only the required members for an EC key — `crv`, `kty`, `x`, `y` — are
-/// included, serialized as a whitespace-free JSON object with the members in
-/// lexicographic order, exactly as RFC 7638 §3.2 prescribes.
+/// **For callers that keep an allow-list.** [`verify_pop`] takes every kind of
+/// key in [`KeyAlg`]; a caller that should not — a relay's node key at
+/// enrolment is EC-only — checks this first rather than having that decided
+/// for it here. An `Ok` means the key is one [`verify_pop`] can use, not just
+/// that its `kty` was recognised.
+pub fn key_alg(jwk: &Value) -> Result<KeyAlg, PopError> {
+    Ok(match parse_key(jwk)? {
+        EndpointKey::P256(_) => KeyAlg::Es256,
+        EndpointKey::MlDsa { alg, .. } => alg,
+    })
+}
+
+/// A parsed Endpoint public key.
+enum EndpointKey {
+    P256(p256::PublicKey),
+    MlDsa { alg: KeyAlg, public: Vec<u8> },
+}
+
+/// Parse any supported Endpoint JWK, choosing by its `kty`.
+fn parse_key(jwk: &Value) -> Result<EndpointKey, PopError> {
+    if !jwk.is_object() {
+        return Err(PopError::JwkNotObject);
+    }
+    match jwk_str(jwk, "kty")? {
+        "EC" => public_key_from_jwk(jwk).map(EndpointKey::P256),
+        "AKP" => {
+            let (alg, _, public) = akp_public(jwk)?;
+            Ok(EndpointKey::MlDsa { alg, public })
+        }
+        _ => Err(PopError::UnsupportedKey),
+    }
+}
+
+/// The parameter set, the `pub` member as written, and the decoded public key
+/// of an `AKP` JWK (RFC 9964).
+///
+/// **Strict, because these JWKs are attacker-supplied.** `alg` must be one of
+/// the two parameter sets Identity accepts; `pub` must be canonical
+/// base64url — no padding, no trailing bits, so one key has one spelling and
+/// one thumbprint — and exactly the length FIPS 204 gives the parameter set.
+/// The caller has already checked `kty`.
+fn akp_public(jwk: &Value) -> Result<(KeyAlg, &str, Vec<u8>), PopError> {
+    refuse_private_members(jwk)?;
+    let alg = match jwk_str(jwk, "alg")? {
+        "ML-DSA-65" => KeyAlg::MlDsa65,
+        "ML-DSA-87" => KeyAlg::MlDsa87,
+        // ML-DSA-44 included: registered by RFC 9964, refused by Identity.
+        _ => return Err(PopError::UnsupportedKey),
+    };
+    let (public_len, _) = alg.ml_dsa_lengths().expect("an AKP alg is ML-DSA");
+    let pub_b64 = jwk_str(jwk, "pub")?;
+    let public = URL_SAFE_NO_PAD
+        .decode(pub_b64)
+        .map_err(|_| PopError::InvalidPublicKey("`pub` is not base64url".into()))?;
+    if public.len() != public_len {
+        return Err(PopError::InvalidPublicKey(format!(
+            "`pub` is not the {public_len} bytes an {alg:?} public key is"
+        )));
+    }
+    Ok((alg, pub_b64, public))
+}
+
+/// Refuse a JWK that carries private key material — `d` for `EC`, `priv` for
+/// `AKP` — rather than ignore it.
+///
+/// A private key arriving where a public one is expected means something
+/// upstream is mishandling it, and quietly using its public half would hide
+/// that. Both members are checked whatever the `kty`, since neither belongs in
+/// a public key of any type.
+fn refuse_private_members(jwk: &Value) -> Result<(), PopError> {
+    for member in ["d", "priv"] {
+        if jwk.get(member).is_some() {
+            return Err(PopError::InvalidPublicKey(format!(
+                "JWK carries private key material (`{member}`)"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Compute the RFC 7638 JWK thumbprint (SHA-256) of an Endpoint public key.
+///
+/// Only the required members are included, serialized as a whitespace-free
+/// JSON object with the members in lexicographic order, exactly as RFC 7638
+/// §3.2 prescribes: `crv`, `kty`, `x`, `y` for an EC key, and `alg`, `kty`,
+/// `pub` for an AKP key (RFC 9964 §6). **`alg` is hashed for AKP**, unlike
+/// anything in the EC branch, so the thumbprint also pins *which* ML-DSA the
+/// key is for.
 pub fn jwk_thumbprint(jwk: &Value) -> Result<[u8; 32], PopError> {
     if !jwk.is_object() {
         return Err(PopError::JwkNotObject);
     }
-    // Reject a non-EC/P-256 key up front so an unsupported key type is never
-    // mistaken for a merely malformed EC key.
-    if jwk_str(jwk, "kty")? != "EC" {
-        return Err(PopError::UnsupportedKey);
+    refuse_private_members(jwk)?;
+    // Reject an unsupported key up front so it is never mistaken for a merely
+    // malformed supported one.
+    match jwk_str(jwk, "kty")? {
+        "EC" => {}
+        "AKP" => {
+            let (alg, pub_b64, _) = akp_public(jwk)?;
+            let alg = match alg {
+                KeyAlg::MlDsa65 => "ML-DSA-65",
+                KeyAlg::MlDsa87 => "ML-DSA-87",
+                KeyAlg::Es256 => unreachable!("an AKP key is ML-DSA"),
+            };
+            // alg < kty < pub. `pub_b64` is canonical, as `akp_public` checked.
+            let canonical = format!(
+                "{{\"alg\":{},\"kty\":\"AKP\",\"pub\":{}}}",
+                json_string(alg),
+                json_string(pub_b64),
+            );
+            return Ok(Sha256::digest(canonical.as_bytes()).into());
+        }
+        _ => return Err(PopError::UnsupportedKey),
     }
     if jwk_str(jwk, "crv")? != "P-256" {
         return Err(PopError::UnsupportedKey);
@@ -178,11 +322,13 @@ const SEC1_UNCOMPRESSED_LEN: usize = 1 + 2 * COORDINATE_LEN;
 /// `from_jwk_str` did not do — it refused the whole key. That is deliberate
 /// here: a JWK from a JWKS carries `kid`, `use`, `alg`, and none of them
 /// change which key this is or what its thumbprint ([`jwk_thumbprint`], and so
-/// the Endpoint ID) comes out as.
+/// the Endpoint ID) comes out as. **Private key material is the exception**:
+/// a `d` is refused rather than ignored (see [`verify_pop`]).
 pub fn public_key_from_jwk(jwk: &Value) -> Result<p256::PublicKey, PopError> {
     if !jwk.is_object() {
         return Err(PopError::JwkNotObject);
     }
+    refuse_private_members(jwk)?;
     if jwk_str(jwk, "kty")? != "EC" {
         return Err(PopError::UnsupportedKey);
     }
@@ -241,20 +387,63 @@ fn coordinate(value: &str) -> Result<[u8; COORDINATE_LEN], PopError> {
 
 /// Verify a PoP signature over `canonical` using the Endpoint's `cnf` JWK.
 ///
-/// The signature must be an ECDSA P-256 / SHA-256 signature (spec §8.0),
-/// base64url-encoded, in either 64-byte fixed (IEEE P1363 `r || s`, as produced
-/// by WebCrypto and JWS ES256) or ASN.1 DER form. Returns `Ok(())` on success.
+/// The algorithm is the key's ([`KeyAlg`]), never the request's. The signature
+/// is base64url without padding, and is:
+///
+/// * for an `EC` / `P-256` key, an ECDSA P-256 / SHA-256 signature (spec §8.0)
+///   in either 64-byte fixed (IEEE P1363 `r || s`, as produced by WebCrypto
+///   and JWS ES256) or ASN.1 DER form;
+/// * for an `AKP` / `ML-DSA-65` or `ML-DSA-87` key, the raw FIPS 204 *pure*
+///   ML-DSA signature with an empty context, of exactly the parameter set's
+///   length.
+///
+/// A JWK carrying private key material (`d`, `priv`) is refused. Returns
+/// `Ok(())` on success.
 pub fn verify_pop(jwk: &Value, canonical: &str, signature_b64url: &str) -> Result<(), PopError> {
-    use p256::ecdsa::signature::Verifier;
-
-    let public_key = public_key_from_jwk(jwk)?;
-    let verifying_key = p256::ecdsa::VerifyingKey::from(public_key);
-
+    let key = parse_key(jwk)?;
     let sig_bytes = URL_SAFE_NO_PAD
         .decode(signature_b64url)
         .map_err(|_| PopError::SignatureEncoding)?;
-    let signature = p256::ecdsa::Signature::from_slice(&sig_bytes)
-        .or_else(|_| p256::ecdsa::Signature::from_der(&sig_bytes))
+    match key {
+        EndpointKey::P256(public_key) => verify_es256(public_key, canonical, &sig_bytes),
+        EndpointKey::MlDsa { alg, public } => verify_ml_dsa(alg, &public, canonical, &sig_bytes),
+    }
+}
+
+fn verify_ml_dsa(
+    alg: KeyAlg,
+    public: &[u8],
+    canonical: &str,
+    sig_bytes: &[u8],
+) -> Result<(), PopError> {
+    use aws_lc_rs::signature::{ML_DSA_65, ML_DSA_87, UnparsedPublicKey};
+
+    let (_, signature_len) = alg.ml_dsa_lengths().expect("an ML-DSA key");
+    if sig_bytes.len() != signature_len {
+        return Err(PopError::SignatureMalformed);
+    }
+    let algorithm = match alg {
+        KeyAlg::MlDsa65 => &ML_DSA_65,
+        KeyAlg::MlDsa87 => &ML_DSA_87,
+        KeyAlg::Es256 => unreachable!("an ML-DSA key"),
+    };
+    // `public` is the raw key at exactly its FIPS 204 length, which is what
+    // keeps `UnparsedPublicKey` from taking it as a DER SPKI instead.
+    UnparsedPublicKey::new(algorithm, public)
+        .verify(canonical.as_bytes(), sig_bytes)
+        .map_err(|_| PopError::VerificationFailed)
+}
+
+fn verify_es256(
+    public_key: p256::PublicKey,
+    canonical: &str,
+    sig_bytes: &[u8],
+) -> Result<(), PopError> {
+    use p256::ecdsa::signature::Verifier;
+
+    let verifying_key = p256::ecdsa::VerifyingKey::from(public_key);
+    let signature = p256::ecdsa::Signature::from_slice(sig_bytes)
+        .or_else(|_| p256::ecdsa::Signature::from_der(sig_bytes))
         .map_err(|_| PopError::SignatureMalformed)?;
 
     verifying_key
@@ -569,5 +758,309 @@ mod tests {
             verify_pop(&jwk, &canonical, "not*base64*"),
             Err(PopError::SignatureEncoding)
         ));
+    }
+
+    /// **The EC identity does not move.** Pinned from the code before ML-DSA
+    /// support went in, so any change to the EC branch that alters a
+    /// thumbprint or Endpoint ID shows up here rather than as every existing
+    /// Endpoint failing to match its token.
+    #[test]
+    fn the_ec_thumbprint_and_endpoint_id_are_pinned() {
+        let (_, jwk) = test_key();
+        assert_eq!(
+            URL_SAFE_NO_PAD.encode(jwk_thumbprint(&jwk).unwrap()),
+            "gWjt7nmB1udyFpLYVp0SxJnI8lJEvl7q8AFYZRqnGV8",
+        );
+        assert_eq!(
+            endpoint_id_from_jwk(&jwk).unwrap(),
+            "ep:4c7c180f53e718e1aab4acb2e8e7fab90521c4b51807a412d4a55a67971cd38b",
+        );
+        assert_eq!(key_alg(&jwk).unwrap(), KeyAlg::Es256);
+    }
+
+    /// An AKP JWK whose `pub` is Identity's fixed test pattern,
+    /// `(i % 251) + 1` over the parameter set's public-key length.
+    fn patterned_akp_jwk(alg: &str, len: usize) -> Value {
+        let public: Vec<u8> = (0..len).map(|i| (i % 251) as u8 + 1).collect();
+        serde_json::json!({"kty": "AKP", "alg": alg, "pub": URL_SAFE_NO_PAD.encode(public)})
+    }
+
+    /// **Against Identity's independently computed vectors** (ISEKAI-identity
+    /// `src/domain/jwk.rs`,
+    /// `the_akp_thumbprint_matches_an_independently_computed_vector`), so the
+    /// two sides agree on which Endpoint an ML-DSA key is.
+    #[test]
+    fn the_akp_thumbprint_matches_identitys_vectors() {
+        for (alg, len, thumbprint, endpoint_id) in [
+            (
+                "ML-DSA-65",
+                1952,
+                "3kiL4VBXaneRXC9ecEej6Z9UQbHAFaARk1x7NVUqhTA",
+                "ep:b451dd8b4fd5f392b849fd9ecea6e5564f69d2913f784ef0140822b90a2e1890",
+            ),
+            (
+                "ML-DSA-87",
+                2592,
+                "LYP9ppXzTkhGp1CTTxzBeFVm25vBtaWiuwSIPgH_Y48",
+                "ep:2fbea87e321aacc1716aadecaf9cbc6c1a21f4e9e42556eb436b22f6cf69a26c",
+            ),
+        ] {
+            let jwk = patterned_akp_jwk(alg, len);
+            assert_eq!(
+                URL_SAFE_NO_PAD.encode(jwk_thumbprint(&jwk).unwrap()),
+                thumbprint,
+                "{alg} thumbprint",
+            );
+            assert_eq!(endpoint_id_from_jwk(&jwk).unwrap(), endpoint_id, "{alg}");
+            assert!(endpoint_id_matches(&endpoint_id[..15], &jwk).unwrap());
+        }
+    }
+
+    /// RFC 9964 §6: `alg`, `kty`, `pub`, in that order — **`alg` is part of
+    /// the hash**, so the thumbprint pins the parameter set as well as the key.
+    #[test]
+    fn the_akp_thumbprint_uses_rfc7638_canonical_ordering() {
+        let jwk = patterned_akp_jwk("ML-DSA-65", 1952);
+        let mut members: Vec<&str> = jwk
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        members.sort_unstable();
+        let expected_canonical = format!(
+            r#"{{"alg":"ML-DSA-65","kty":"AKP","pub":"{}"}}"#,
+            jwk["pub"].as_str().unwrap()
+        );
+        let expected: [u8; 32] = Sha256::digest(expected_canonical.as_bytes()).into();
+        assert_eq!(jwk_thumbprint(&jwk).unwrap(), expected);
+        assert_eq!(members, ["alg", "kty", "pub"]);
+    }
+
+    /// A freshly generated ML-DSA key and its `cnf`-shaped JWK.
+    fn ml_dsa_key(alg: KeyAlg) -> (aws_lc_rs::signature::PqdsaKeyPair, Value) {
+        use aws_lc_rs::signature::{KeyPair, ML_DSA_65_SIGNING, ML_DSA_87_SIGNING, PqdsaKeyPair};
+
+        let (signing, name) = match alg {
+            KeyAlg::MlDsa65 => (&ML_DSA_65_SIGNING, "ML-DSA-65"),
+            KeyAlg::MlDsa87 => (&ML_DSA_87_SIGNING, "ML-DSA-87"),
+            KeyAlg::Es256 => unreachable!(),
+        };
+        let key_pair = PqdsaKeyPair::generate(signing).unwrap();
+        let jwk = serde_json::json!({
+            "kty": "AKP",
+            "alg": name,
+            "pub": URL_SAFE_NO_PAD.encode(key_pair.public_key().as_ref()),
+        });
+        (key_pair, jwk)
+    }
+
+    fn ml_dsa_sign(key_pair: &aws_lc_rs::signature::PqdsaKeyPair, message: &str) -> Vec<u8> {
+        let mut signature = vec![0; key_pair.algorithm().signature_len()];
+        let len = key_pair.sign(message.as_bytes(), &mut signature).unwrap();
+        signature.truncate(len);
+        signature
+    }
+
+    #[test]
+    fn verify_pop_round_trips_ml_dsa_and_refuses_tampering() {
+        for alg in [KeyAlg::MlDsa65, KeyAlg::MlDsa87] {
+            let (key_pair, jwk) = ml_dsa_key(alg);
+            assert_eq!(key_alg(&jwk).unwrap(), alg);
+
+            let endpoint_id = endpoint_id_from_jwk(&jwk).unwrap();
+            let canonical = canonical_pop_string(
+                "POST",
+                "/v1/peer/connect",
+                &endpoint_id,
+                "2026-12-12T08:40:00Z",
+                "nonce-abc",
+                b"{\"capability\":\"cap_x\"}",
+            );
+            let signature = ml_dsa_sign(&key_pair, &canonical);
+            let (_, signature_len) = alg.ml_dsa_lengths().unwrap();
+            assert_eq!(signature.len(), signature_len, "{alg:?}");
+            let sig_b64 = URL_SAFE_NO_PAD.encode(&signature);
+
+            verify_pop(&jwk, &canonical, &sig_b64).unwrap();
+
+            let tampered = canonical.replacen("POST", "GET", 1);
+            assert!(
+                matches!(
+                    verify_pop(&jwk, &tampered, &sig_b64),
+                    Err(PopError::VerificationFailed)
+                ),
+                "{alg:?}: a tampered message was accepted",
+            );
+
+            let mut flipped = signature.clone();
+            flipped[0] ^= 0x01;
+            assert!(
+                matches!(
+                    verify_pop(&jwk, &canonical, &URL_SAFE_NO_PAD.encode(&flipped)),
+                    Err(PopError::VerificationFailed)
+                ),
+                "{alg:?}: a tampered signature was accepted",
+            );
+
+            // A signature that is valid, but by another key of the same kind.
+            let (_, other_jwk) = ml_dsa_key(alg);
+            assert!(matches!(
+                verify_pop(&other_jwk, &canonical, &sig_b64),
+                Err(PopError::VerificationFailed)
+            ));
+        }
+    }
+
+    /// **The key chooses the algorithm.** An ML-DSA-65 signature presented
+    /// under the same `pub` relabelled as ML-DSA-87 — or the other way round —
+    /// does not get through, because the lengths do not fit the other set.
+    #[test]
+    fn a_relabelled_parameter_set_is_refused() {
+        let (key_pair, jwk) = ml_dsa_key(KeyAlg::MlDsa65);
+        let canonical = canonical_pop_string("GET", "/", "ep:a", "t", "n", b"");
+        let sig_b64 = URL_SAFE_NO_PAD.encode(ml_dsa_sign(&key_pair, &canonical));
+        let mut relabelled = jwk.clone();
+        relabelled["alg"] = "ML-DSA-87".into();
+        assert!(matches!(
+            verify_pop(&relabelled, &canonical, &sig_b64),
+            Err(PopError::InvalidPublicKey(_))
+        ));
+    }
+
+    #[test]
+    fn what_is_not_an_accepted_akp_key_is_refused() {
+        let good = patterned_akp_jwk("ML-DSA-65", 1952);
+        let pub_b64 = good["pub"].as_str().unwrap().to_owned();
+        let short = URL_SAFE_NO_PAD.encode(&URL_SAFE_NO_PAD.decode(&pub_b64).unwrap()[1..]);
+        // 1952 is not a multiple of 3, so the canonical spelling ends in
+        // spare bits and a padded one exists.
+        assert_ne!(1952 % 3, 0);
+
+        type IsExpected = fn(&PopError) -> bool;
+        let cases: Vec<(&str, Value, IsExpected)> = vec![
+            (
+                // Registered by RFC 9964, not accepted by Identity.
+                "ML-DSA-44",
+                patterned_akp_jwk("ML-DSA-44", 1312),
+                |e| matches!(e, PopError::UnsupportedKey),
+            ),
+            (
+                "an EC alg on an AKP key",
+                serde_json::json!({"kty": "AKP", "alg": "ES256", "pub": pub_b64}),
+                |e| matches!(e, PopError::UnsupportedKey),
+            ),
+            (
+                "no alg",
+                serde_json::json!({"kty": "AKP", "pub": pub_b64}),
+                |e| matches!(e, PopError::JwkMissingField("alg")),
+            ),
+            (
+                "no pub",
+                serde_json::json!({"kty": "AKP", "alg": "ML-DSA-65"}),
+                |e| matches!(e, PopError::JwkMissingField("pub")),
+            ),
+            (
+                "a short pub",
+                serde_json::json!({"kty": "AKP", "alg": "ML-DSA-65", "pub": short}),
+                |e| matches!(e, PopError::InvalidPublicKey(_)),
+            ),
+            (
+                // ML-DSA-87's length under ML-DSA-65's name.
+                "a pub of the other parameter set's length",
+                patterned_akp_jwk("ML-DSA-65", 2592),
+                |e| matches!(e, PopError::InvalidPublicKey(_)),
+            ),
+            (
+                "a padded pub",
+                serde_json::json!({"kty": "AKP", "alg": "ML-DSA-65", "pub": format!("{pub_b64}=")}),
+                |e| matches!(e, PopError::InvalidPublicKey(_)),
+            ),
+            (
+                "a pub with trailing bits set",
+                serde_json::json!({
+                    "kty": "AKP",
+                    "alg": "ML-DSA-65",
+                    "pub": with_trailing_bits(&pub_b64),
+                }),
+                |e| matches!(e, PopError::InvalidPublicKey(_)),
+            ),
+            (
+                "a priv member",
+                serde_json::json!({
+                    "kty": "AKP",
+                    "alg": "ML-DSA-65",
+                    "pub": pub_b64,
+                    "priv": "AAAA",
+                }),
+                |e| matches!(e, PopError::InvalidPublicKey(_)),
+            ),
+        ];
+        let canonical = canonical_pop_string("GET", "/", "ep:a", "t", "n", b"");
+        let signature = URL_SAFE_NO_PAD.encode(vec![0u8; 3309]);
+        for (what, jwk, expected) in cases {
+            // Every entry point refuses it, the same way.
+            for (entry, result) in [
+                ("jwk_thumbprint", jwk_thumbprint(&jwk).map(|_| ())),
+                ("key_alg", key_alg(&jwk).map(|_| ())),
+                ("verify_pop", verify_pop(&jwk, &canonical, &signature)),
+            ] {
+                match result {
+                    Err(e) if expected(&e) => {}
+                    other => panic!("{what}: {entry} gave {other:?}"),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_malformed_ml_dsa_signature_is_refused() {
+        let (key_pair, jwk) = ml_dsa_key(KeyAlg::MlDsa65);
+        let canonical = canonical_pop_string("GET", "/", "ep:a", "t", "n", b"");
+        let signature = ml_dsa_sign(&key_pair, &canonical);
+        let sig_b64 = URL_SAFE_NO_PAD.encode(&signature);
+
+        // One byte short, and one byte long.
+        for wrong in [
+            &signature[..3308],
+            &[signature.as_slice(), &[0]].concat()[..],
+        ] {
+            assert!(matches!(
+                verify_pop(&jwk, &canonical, &URL_SAFE_NO_PAD.encode(wrong)),
+                Err(PopError::SignatureMalformed)
+            ));
+        }
+        // 3309 bytes leave spare bits, so a padded spelling exists; it is
+        // refused as encoding rather than decoded to the same signature.
+        assert!(matches!(
+            verify_pop(&jwk, &canonical, &format!("{sig_b64}=")),
+            Err(PopError::SignatureEncoding)
+        ));
+    }
+
+    /// `d` is refused on an EC key too: the check is for every caller, not
+    /// only the AKP path.
+    #[test]
+    fn an_ec_jwk_with_a_private_scalar_is_refused() {
+        let (signing_key, jwk) = test_key();
+        let mut private = jwk.clone();
+        private["d"] = URL_SAFE_NO_PAD.encode(signing_key.to_bytes()).into();
+        let canonical = canonical_pop_string("GET", "/", "ep:a", "t", "n", b"");
+        let signature: p256::ecdsa::Signature = signing_key.sign(canonical.as_bytes());
+        let sig_b64 = URL_SAFE_NO_PAD.encode(signature.to_bytes());
+
+        assert!(matches!(
+            public_key_from_jwk(&private),
+            Err(PopError::InvalidPublicKey(_))
+        ));
+        assert!(matches!(
+            jwk_thumbprint(&private),
+            Err(PopError::InvalidPublicKey(_))
+        ));
+        assert!(matches!(
+            verify_pop(&private, &canonical, &sig_b64),
+            Err(PopError::InvalidPublicKey(_))
+        ));
+        verify_pop(&jwk, &canonical, &sig_b64).unwrap();
     }
 }
